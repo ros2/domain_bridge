@@ -51,15 +51,17 @@ if(CMAKE_COMPILER_IS_GNUCXX)
   target_link_libraries(${PROJECT_NAME}_lib stdc++fs)
 endif()
 
-ament_target_dependencies(${PROJECT_NAME}_lib
-  rclcpp
-  rclcpp_components
-  rcutils
-  rosbag2_cpp
-  rosidl_typesupport_cpp
-  yaml_cpp_vendor
-  zstd
-)
+target_include_directories(${PROJECT_NAME}_lib PUBLIC
+  ${yaml_cpp_vendor_INCLUDE_DIRS}
+  ${zstd_INCLUDE_DIRS})
+target_link_libraries(${PROJECT_NAME}_lib
+  rclcpp::rclcpp
+  ${rclcpp_components_TARGETS}
+  rcutils::rcutils
+  rosbag2_cpp::rosbag2_cpp
+  rosidl_typesupport_cpp::rosidl_typesupport_cpp
+  ${yaml_cpp_vendor_LIBRARIES}
+  ${zstd_LIBRARIES})
 
 rosidl_get_typesupport_target(cpp_typesupport_target
   ${PROJECT_NAME} "rosidl_typesupport_cpp")
@@ -71,8 +73,7 @@ add_executable(${PROJECT_NAME}_exec
   src/domain_bridge.cpp
 )
 
-ament_target_dependencies(${PROJECT_NAME}_exec
-  "rclcpp_components")
+target_link_libraries(${PROJECT_NAME}_exec ${rclcpp_components_TARGETS})
 
 set_target_properties(${PROJECT_NAME}_exec PROPERTIES OUTPUT_NAME ${PROJECT_NAME} PREFIX "")
 
@@ -99,9 +100,7 @@ if(rti_connext_dds_cmake_module_FOUND AND rcpputils_FOUND)
       RTIConnextDDS::c_api
     )
 
-    ament_target_dependencies(${PROJECT_NAME}_rti_exec
-      rcpputils
-    )
+    target_link_libraries(${PROJECT_NAME}_rti_exec rcpputils::rcpputils)
     list(APPEND executables ${PROJECT_NAME}_rti_exec)
   endif()
 endif()
@@ -148,11 +147,10 @@ if(BUILD_TESTING)
   add_library(${PROJECT_NAME}_test_component_lib SHARED
     test/${PROJECT_NAME}/test_component.cpp
   )
-  ament_target_dependencies(${PROJECT_NAME}_test_component_lib
-    rclcpp
-    rclcpp_components
-    test_msgs
-  )
+  target_link_libraries(${PROJECT_NAME}_test_component_lib
+    rclcpp::rclcpp
+    ${rclcpp_components_TARGETS}
+    ${test_msgs_TARGETS})
   rclcpp_components_register_node(${PROJECT_NAME}_test_component_lib
     PLUGIN "domain_bridge::TestComponent"
     EXECUTABLE test_component)
