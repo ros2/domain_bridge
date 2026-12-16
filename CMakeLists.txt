@@ -52,8 +52,7 @@ if(CMAKE_COMPILER_IS_GNUCXX)
 endif()
 
 target_include_directories(${PROJECT_NAME}_lib PUBLIC
-  ${yaml_cpp_vendor_INCLUDE_DIRS}
-  ${zstd_INCLUDE_DIRS})
+  ${yaml_cpp_vendor_INCLUDE_DIRS})
 target_link_libraries(${PROJECT_NAME}_lib
   rclcpp::rclcpp
   ${rclcpp_components_TARGETS}
@@ -61,7 +60,7 @@ target_link_libraries(${PROJECT_NAME}_lib
   rosbag2_cpp::rosbag2_cpp
   rosidl_typesupport_cpp::rosidl_typesupport_cpp
   ${yaml_cpp_vendor_LIBRARIES}
-  ${zstd_LIBRARIES})
+  zstd::zstd)
 
 rosidl_get_typesupport_target(cpp_typesupport_target
   ${PROJECT_NAME} "rosidl_typesupport_cpp")
