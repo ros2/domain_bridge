@@ -140,7 +140,8 @@ TEST_F(TestDomainBridgeServices, bridge_service)
   auto future = cli->async_send_request(std::make_shared<test_msgs::srv::Empty::Request>());
   ScopedAsyncSpinner spinner{context_1_};
   spinner.get_executor().add_node(node_1_);
-  spinner.get_executor().add_node(node_2_);
+  ScopedAsyncSpinner receiver{context_2_};
+  receiver.get_executor().add_node(node_2_);
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_request]() {return got_request.load();}, 3s));
   EXPECT_EQ(future.wait_for(3s), std::future_status::ready);

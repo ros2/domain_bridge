@@ -101,7 +101,7 @@ public:
    * When the executor is running ROS traffic will be bridged between domains.
    * Only topics registered with \ref bridge_topic() will have their messages forwarded.
    *
-   * This method will add all nodes associated with this bridge to the provided executor.
+   * This method adds the automatic callback groups of the current bridge nodes.
    *
    * \param executor: The executor to add this domain bridge to.
    */

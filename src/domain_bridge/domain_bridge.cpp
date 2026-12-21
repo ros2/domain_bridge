@@ -534,7 +534,19 @@ public:
   void add_to_executor(rclcpp::Executor & executor)
   {
     for (const auto & domain_id_node_pair : node_map_) {
+#if RCLCPP_VERSION_GTE(30, 1, 1)
+      const auto node = domain_id_node_pair.second->get_node_base_interface();
+      // Each domain has a separate context. Register the groups with the caller's
+      // executor so it controls when forwarding starts and stops.
+      node->for_each_callback_group(
+        [&executor, &node](const rclcpp::CallbackGroup::SharedPtr & group) {
+          if (group->automatically_add_to_executor_with_node()) {
+            executor.add_callback_group(group, node);
+          }
+        });
+#else
       executor.add_node(domain_id_node_pair.second);
+#endif
     }
   }
 

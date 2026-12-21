@@ -15,10 +15,12 @@
 #ifndef DOMAIN_BRIDGE__COMPONENT_MANAGER_HPP__
 #define DOMAIN_BRIDGE__COMPONENT_MANAGER_HPP__
 
-#include "rclcpp_components/component_manager.hpp"
-
+#include <cstdint>
 #include <memory>
 #include <unordered_map>
+
+#include "rclcpp/version.h"
+#include "rclcpp_components/component_manager.hpp"
 
 #include "domain_bridge/visibility_control.hpp"
 
@@ -29,12 +31,28 @@ class ComponentManager : public rclcpp_components::ComponentManager
 {
   using rclcpp_components::ComponentManager::ComponentManager;
 
+#if RCLCPP_VERSION_GTE(30, 1, 1)
+
+public:
+  DOMAIN_BRIDGE_PUBLIC
+  ~ComponentManager() override;
+#endif
+
 protected:
   DOMAIN_BRIDGE_PUBLIC
   rclcpp::NodeOptions
   create_node_options(const std::shared_ptr<LoadNode::Request> request) override;
 
+#if RCLCPP_VERSION_GTE(30, 1, 1)
+  void add_node_to_executor(uint64_t node_id) override;
+  void remove_node_from_executor(uint64_t node_id) override;
+#endif
+
 private:
+#if RCLCPP_VERSION_GTE(30, 1, 1)
+  class ComponentExecutor;
+  std::unordered_map<uint64_t, std::shared_ptr<ComponentExecutor>> executors_;
+#endif
   std::unordered_map<std::size_t, std::shared_ptr<rclcpp::Context>> contexts_;
 };
 
