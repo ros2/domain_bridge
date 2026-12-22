@@ -388,8 +388,6 @@ TEST_F(TestDomainBridgeEndToEnd, create_reversed_bridge)
 
 TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
 {
-  rclcpp::init(0, nullptr);
-  auto client_node = std::make_shared<rclcpp::Node>("client_node");
   // Keep the executor alive during manager teardown, as in the bridge executable.
   std::shared_ptr<rclcpp::Executor> manager_executor;
   std::shared_ptr<domain_bridge::ComponentManager> manager;
@@ -402,17 +400,16 @@ TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
 
   std::atomic<bool> got_message = false;
 
-  // Add component manager, client, and node_2 (to receive the message)
-  ScopedAsyncSpinner spinner{client_node->get_node_base_interface()->get_context()};
+  // Use the receiving domain for the manager and its service client.
+  ScopedAsyncSpinner spinner{context_2_};
   manager_executor = spinner.get_executor_ptr();
-  manager = std::make_shared<domain_bridge::ComponentManager>(manager_executor);
+  manager = std::make_shared<domain_bridge::ComponentManager>(
+    manager_executor, "ComponentManager", rclcpp::NodeOptions().context(context_2_));
   spinner.get_executor().add_node(manager);
-  spinner.get_executor().add_node(client_node);
-  ScopedAsyncSpinner receiver{context_2_};
-  receiver.get_executor().add_node(node_2_);
+  spinner.get_executor().add_node(node_2_);
 
   // Wait for LoadNode service
-  auto client = client_node->create_client<composition_interfaces::srv::LoadNode>(
+  auto client = node_2_->create_client<composition_interfaces::srv::LoadNode>(
     "/ComponentManager/_container/load_node");
   if (!client->wait_for_service(5s)) {
     ASSERT_TRUE(false) << "service not available after waiting";
@@ -441,7 +438,7 @@ TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 5s));
 
-  auto unload = client_node->create_client<composition_interfaces::srv::UnloadNode>(
+  auto unload = node_2_->create_client<composition_interfaces::srv::UnloadNode>(
     "/ComponentManager/_container/unload_node");
   ASSERT_TRUE(unload->wait_for_service(5s));
   auto unload_request = std::make_shared<composition_interfaces::srv::UnloadNode::Request>();
@@ -453,5 +450,7 @@ TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
   // Leave a component loaded to exercise shutdown without an unload request.
   auto reloaded = client->async_send_request(request);
   ASSERT_EQ(reloaded.wait_for(5s), std::future_status::ready);
-  EXPECT_TRUE(reloaded.get()->success);
+  ASSERT_TRUE(reloaded.get()->success);
+  got_message = false;
+  EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 5s));
 }
