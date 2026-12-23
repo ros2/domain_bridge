@@ -48,6 +48,12 @@ protected:
     node_options_2_.context(context_2_);
   }
 
+  static void TearDownTestCase()
+  {
+    context_1_->shutdown("QoS tests finished");
+    context_2_->shutdown("QoS tests finished");
+  }
+
   static const std::size_t domain_1_{1u};
   static const std::size_t domain_2_{2u};
   static std::shared_ptr<rclcpp::Context> context_1_;

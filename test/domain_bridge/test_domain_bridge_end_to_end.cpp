@@ -14,10 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include <future>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "composition_interfaces/srv/unload_node.hpp"
 #include "rclcpp/context.hpp"
 #include "rclcpp/executors.hpp"
 #include "rclcpp/node.hpp"
@@ -157,7 +159,8 @@ TEST_F(TestDomainBridgeEndToEnd, remap_topic_name)
   pub->publish(test_msgs::msg::BasicTypes{});
   ScopedAsyncSpinner spinner{context_1_};
   spinner.get_executor().add_node(node_1_);
-  spinner.get_executor().add_node(node_2_);
+  ScopedAsyncSpinner receiver{context_2_};
+  receiver.get_executor().add_node(node_2_);
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 10s));
 }
@@ -190,7 +193,8 @@ TEST_F(TestDomainBridgeEndToEnd, remap_topic_name_with_substitution)
   pub->publish(test_msgs::msg::BasicTypes{});
   ScopedAsyncSpinner spinner{context_1_};
   spinner.get_executor().add_node(node_1_);
-  spinner.get_executor().add_node(node_2_);
+  ScopedAsyncSpinner receiver{context_2_};
+  receiver.get_executor().add_node(node_2_);
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 10s));
 }
@@ -225,7 +229,8 @@ TEST_F(TestDomainBridgeEndToEnd, wait_for_subscription)
   pub->publish(test_msgs::msg::BasicTypes{});
   ScopedAsyncSpinner spinner{context_1_};
   spinner.get_executor().add_node(node_1_);
-  spinner.get_executor().add_node(node_2_);
+  ScopedAsyncSpinner receiver{context_2_};
+  receiver.get_executor().add_node(node_2_);
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 10s));
 }
@@ -261,7 +266,8 @@ TEST_F(TestDomainBridgeEndToEnd, auto_remove_no_subscription)
   pub->publish(test_msgs::msg::BasicTypes{});
   ScopedAsyncSpinner spinner{context_1_};
   spinner.get_executor().add_node(node_1_);
-  spinner.get_executor().add_node(node_2_);
+  ScopedAsyncSpinner receiver{context_2_};
+  receiver.get_executor().add_node(node_2_);
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 10s));
   sub.reset();
@@ -293,7 +299,8 @@ TEST_F(TestDomainBridgeEndToEnd, compress_mode)
   pub->publish(test_msgs::msg::BasicTypes{});
   ScopedAsyncSpinner spinner{context_1_};
   spinner.get_executor().add_node(node_1_);
-  spinner.get_executor().add_node(node_2_);
+  ScopedAsyncSpinner receiver{context_2_};
+  receiver.get_executor().add_node(node_2_);
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 10s));
 }
@@ -330,7 +337,8 @@ TEST_F(TestDomainBridgeEndToEnd, decompress_mode)
   pub->publish(compressed_msg);
   ScopedAsyncSpinner spinner{context_1_};
   spinner.get_executor().add_node(node_1_);
-  spinner.get_executor().add_node(node_2_);
+  ScopedAsyncSpinner receiver{context_2_};
+  receiver.get_executor().add_node(node_2_);
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 10s));
 }
@@ -380,9 +388,9 @@ TEST_F(TestDomainBridgeEndToEnd, create_reversed_bridge)
 
 TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
 {
-  rclcpp::init(0, nullptr);
-  auto client_node = std::make_shared<rclcpp::Node>("client_node");
-  std::shared_ptr<domain_bridge::ComponentManager> manager = nullptr;
+  // Keep the executor alive during manager teardown, as in the bridge executable.
+  std::shared_ptr<rclcpp::Executor> manager_executor;
+  std::shared_ptr<domain_bridge::ComponentManager> manager;
 
   // Bridge topic
   const std::string topic_name("test_domain_bridge_component_manager");
@@ -390,15 +398,18 @@ TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
   bridge.bridge_topic(
     topic_name, "test_msgs/msg/BasicTypes", kDomain1, kDomain2);
 
-  // Add component manager, client, and node_2 (to receive the message)
-  ScopedAsyncSpinner spinner{context_1_};
-  manager = std::make_shared<domain_bridge::ComponentManager>(spinner.get_executor_ptr());
+  std::atomic<bool> got_message = false;
+
+  // Use the receiving domain for the manager and its service client.
+  ScopedAsyncSpinner spinner{context_2_};
+  manager_executor = spinner.get_executor_ptr();
+  manager = std::make_shared<domain_bridge::ComponentManager>(
+    manager_executor, "ComponentManager", rclcpp::NodeOptions().context(context_2_));
   spinner.get_executor().add_node(manager);
-  spinner.get_executor().add_node(client_node);
   spinner.get_executor().add_node(node_2_);
 
   // Wait for LoadNode service
-  auto client = client_node->create_client<composition_interfaces::srv::LoadNode>(
+  auto client = node_2_->create_client<composition_interfaces::srv::LoadNode>(
     "/ComponentManager/_container/load_node");
   if (!client->wait_for_service(5s)) {
     ASSERT_TRUE(false) << "service not available after waiting";
@@ -413,10 +424,11 @@ TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
   rclcpp::Parameter domain_id_1("domain_id", rclcpp::ParameterValue(1));
   request->extra_arguments.push_back(domain_id_1.to_parameter_msg());
   auto result = client->async_send_request(request);
-  EXPECT_TRUE(result.get()->success);
+  ASSERT_EQ(result.wait_for(5s), std::future_status::ready);
+  auto response = result.get();
+  ASSERT_TRUE(response->success) << response->error_message;
 
   // Create subscriber on domain 2
-  std::atomic<bool> got_message = false;
   auto sub = node_2_->create_subscription<test_msgs::msg::BasicTypes>(
     topic_name,
     1,
@@ -424,5 +436,21 @@ TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
 
   // Add bridge and verify message from component is received
   bridge.add_to_executor(spinner.get_executor());
-  EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 1s));
+  EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 5s));
+
+  auto unload = node_2_->create_client<composition_interfaces::srv::UnloadNode>(
+    "/ComponentManager/_container/unload_node");
+  ASSERT_TRUE(unload->wait_for_service(5s));
+  auto unload_request = std::make_shared<composition_interfaces::srv::UnloadNode::Request>();
+  unload_request->unique_id = response->unique_id;
+  auto unloaded = unload->async_send_request(unload_request);
+  ASSERT_EQ(unloaded.wait_for(5s), std::future_status::ready);
+  ASSERT_TRUE(unloaded.get()->success);
+
+  // Leave a component loaded to exercise shutdown without an unload request.
+  auto reloaded = client->async_send_request(request);
+  ASSERT_EQ(reloaded.wait_for(5s), std::future_status::ready);
+  ASSERT_TRUE(reloaded.get()->success);
+  got_message = false;
+  EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 5s));
 }

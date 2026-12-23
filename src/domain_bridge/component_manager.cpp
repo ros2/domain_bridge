@@ -14,7 +14,11 @@
 
 #include "domain_bridge/component_manager.hpp"
 
+#include <future>
 #include <memory>
+#include <thread>
+
+#include "rclcpp/executors/single_threaded_executor.hpp"
 
 namespace domain_bridge
 {
@@ -59,5 +63,66 @@ ComponentManager::create_node_options(const std::shared_ptr<LoadNode::Request> r
 
   return options;
 }
+
+#if RCLCPP_VERSION_GTE(30, 1, 1)
+// A component can create callback groups after loading, so spin the entire
+// node in its own context when it cannot join the manager's executor.
+class ComponentManager::ComponentExecutor
+{
+public:
+  explicit ComponentExecutor(const rclcpp::node_interfaces::NodeBaseInterface::SharedPtr & node)
+  {
+    rclcpp::ExecutorOptions options;
+    options.context = node->get_context();
+    executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>(options);
+    executor_->add_node(node);
+    thread_ = std::thread(
+      [this, stop = stop_.get_future()] {
+        executor_->spin_until_future_complete(stop);
+      });
+  }
+
+  ~ComponentExecutor()
+  {
+    // The future also covers unload before the thread starts spinning.
+    stop_.set_value();
+    executor_->cancel();
+    thread_.join();
+  }
+
+private:
+  std::shared_ptr<rclcpp::Executor> executor_;
+  std::promise<void> stop_;
+  std::thread thread_;
+};
+
+ComponentManager::~ComponentManager()
+{
+  // The base destructor removes all remaining nodes from the manager's executor.
+  for (auto & entry : executors_) {
+    entry.second.reset();
+    node_wrappers_.erase(entry.first);
+  }
+}
+
+void
+ComponentManager::add_node_to_executor(uint64_t node_id)
+{
+  auto node = node_wrappers_.at(node_id).get_node_base_interface();
+  if (node->get_context() == get_node_base_interface()->get_context()) {
+    rclcpp_components::ComponentManager::add_node_to_executor(node_id);
+  } else {
+    executors_.emplace(node_id, std::make_shared<ComponentExecutor>(node));
+  }
+}
+
+void
+ComponentManager::remove_node_from_executor(uint64_t node_id)
+{
+  if (!executors_.erase(node_id)) {
+    rclcpp_components::ComponentManager::remove_node_from_executor(node_id);
+  }
+}
+#endif
 
 }  // namespace domain_bridge
