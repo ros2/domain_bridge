@@ -8,9 +8,7 @@ ament_add_gmock(test_domain_bridge
   domain_bridge/test_domain_bridge.cpp
 )
 if(TARGET test_domain_bridge)
-  ament_target_dependencies(test_domain_bridge
-    "rclcpp"
-  )
+  target_link_libraries(test_domain_bridge rclcpp::rclcpp)
   target_link_libraries(test_domain_bridge ${PROJECT_NAME}_lib)
 endif()
 
@@ -30,10 +28,9 @@ function(add_communication_tests)
     ENV ${rmw_implementation_env}
   )
   if(TARGET test_qos_matching${target_suffix})
-    ament_target_dependencies(test_qos_matching${target_suffix}
-      "rclcpp"
-      "test_msgs"
-    )
+    target_link_libraries(test_qos_matching${target_suffix}
+      rclcpp::rclcpp
+      ${test_msgs_TARGETS})
     target_link_libraries(test_qos_matching${target_suffix} ${PROJECT_NAME}_lib)
   endif()
 
@@ -42,10 +39,9 @@ function(add_communication_tests)
     ENV ${rmw_implementation_env}
   )
   if(TARGET test_domain_bridge_end_to_end${target_suffix})
-    ament_target_dependencies(test_domain_bridge_end_to_end${target_suffix}
-      "rclcpp"
-      "test_msgs"
-    )
+    target_link_libraries(test_domain_bridge_end_to_end${target_suffix}
+      rclcpp::rclcpp
+      ${test_msgs_TARGETS})
     target_link_libraries(test_domain_bridge_end_to_end${target_suffix} ${PROJECT_NAME}_lib)
   endif()
 
@@ -54,10 +50,9 @@ function(add_communication_tests)
     ENV ${rmw_implementation_env}
   )
   if(TARGET test_domain_bridge_services${target_suffix})
-    ament_target_dependencies(test_domain_bridge_services${target_suffix}
-      "rclcpp"
-      "test_msgs"
-    )
+    target_link_libraries(test_domain_bridge_services${target_suffix}
+      rclcpp::rclcpp
+      ${test_msgs_TARGETS})
     target_link_libraries(test_domain_bridge_services${target_suffix} ${PROJECT_NAME}_lib)
   endif()
 endfunction()
