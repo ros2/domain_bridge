@@ -55,6 +55,18 @@ function(add_communication_tests)
       ${test_msgs_TARGETS})
     target_link_libraries(test_domain_bridge_services${target_suffix} ${PROJECT_NAME}_lib)
   endif()
+
+  ament_add_gmock(test_wait_for_graph_events${target_suffix}
+    domain_bridge/test_wait_for_graph_events.cpp
+    ENV ${rmw_implementation_env}
+  )
+  if(TARGET test_wait_for_graph_events${target_suffix})
+    target_include_directories(test_wait_for_graph_events${target_suffix} PRIVATE
+      ${PROJECT_SOURCE_DIR}/src/${PROJECT_NAME})
+    target_link_libraries(test_wait_for_graph_events${target_suffix}
+      rclcpp::rclcpp
+      ${test_msgs_TARGETS})
+  endif()
 endfunction()
 call_for_each_rmw_implementation(add_communication_tests)
 

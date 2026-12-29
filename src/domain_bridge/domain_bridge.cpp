@@ -122,14 +122,15 @@ public:
   {
     switch (options.mode()) {
       case DomainBridgeOptions::Mode::Decompress:
-        dctx_ = std::unique_ptr<ZSTD_DCtx, size_t (*)(ZSTD_DCtx *)>(
+        dctx_ = std::shared_ptr<ZSTD_DCtx>(
           ZSTD_createDCtx(),
           ZSTD_freeDCtx);
         break;
       case DomainBridgeOptions::Mode::Compress:
-        cctx_ = std::unique_ptr<ZSTD_CCtx, size_t (*)(ZSTD_CCtx *)>(
+        cctx_ = std::shared_ptr<ZSTD_CCtx>(
           ZSTD_createCCtx(),
           ZSTD_freeCCtx);
+        break;
       default:
         break;
     }
@@ -259,12 +260,12 @@ public:
         callback = [
           serializer = rclcpp::Serialization<domain_bridge::msg::CompressedMsg>{},
           publisher,
-          cctx = cctx_.get()
+          cctx = cctx_
           ](std::shared_ptr<rclcpp::SerializedMessage> msg)
           {
             // Publish message into the other domain
             domain_bridge::msg::CompressedMsg compressed_msg;
-            compressed_msg.data = domain_bridge::compress_message(cctx, std::move(*msg));
+            compressed_msg.data = domain_bridge::compress_message(cctx.get(), std::move(*msg));
             rclcpp::SerializedMessage serialized_compressed_msg;
             serializer.serialize_message(&compressed_msg, &serialized_compressed_msg);
             publisher->publish(serialized_compressed_msg);
@@ -274,14 +275,14 @@ public:
         callback = [
           serializer = rclcpp::Serialization<domain_bridge::msg::CompressedMsg>{},
           publisher,
-          dctx = dctx_.get()
+          dctx = dctx_
           ](std::shared_ptr<rclcpp::SerializedMessage> serialized_compressed_msg)
           {
             // Publish message into the other domain
             domain_bridge::msg::CompressedMsg compressed_msg;
             serializer.deserialize_message(serialized_compressed_msg.get(), &compressed_msg);
             rclcpp::SerializedMessage msg = domain_bridge::decompress_message(
-              dctx, std::move(compressed_msg.data));
+              dctx.get(), std::move(compressed_msg.data));
             publisher->publish(msg);
           };
         break;
@@ -550,6 +551,13 @@ public:
 
   DomainBridgeOptions options_;
 
+  // Warn: The destruction order does matter here!
+  // Declare ZSTD contexts before node_map_, bridged_topics_, and
+  // wait_for_graph_events_ so reverse member destruction stops worker threads
+  // and destroys subscriptions/nodes before freeing ZSTD contexts.
+  std::shared_ptr<ZSTD_DCtx> dctx_;
+  std::shared_ptr<ZSTD_CCtx> cctx_;
+
   /// Map of domain IDs to ROS nodes
   NodeMap node_map_;
 
@@ -565,13 +573,8 @@ public:
   /// Cache of typesupport libraries
   TypesupportMap loaded_typesupports_;
 
-  /// QoS event handler
+  /// QoS event handler (declared last so background threads join first on destruction)
   WaitForGraphEvents wait_for_graph_events_;
-
-  // Warn: The destruction order does matter here!
-  // The subscription are capturing the raw pointer!
-  std::unique_ptr<ZSTD_DCtx, size_t (*)(ZSTD_DCtx *)> dctx_{nullptr, &ZSTD_freeDCtx};
-  std::unique_ptr<ZSTD_CCtx, size_t (*)(ZSTD_CCtx *)> cctx_{nullptr, &ZSTD_freeCCtx};
 };  // class DomainBridgeImpl
 
 namespace detail

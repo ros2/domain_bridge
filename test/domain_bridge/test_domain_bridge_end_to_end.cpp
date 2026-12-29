@@ -14,8 +14,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "rclcpp/context.hpp"
@@ -425,4 +427,102 @@ TEST_F(TestDomainBridgeEndToEnd, domain_bridge_component_manager)
   // Add bridge and verify message from component is received
   bridge.add_to_executor(spinner.get_executor());
   EXPECT_TRUE(poll_condition([&got_message]() {return got_message.load();}, 1s));
+}
+
+TEST_F(TestDomainBridgeEndToEnd, compress_decompress_teardown_under_active_pubsub)
+{
+  // Repeatedly create, exercise, and tear down Compress and Decompress bridges
+  // while publishers and the executor are actively running to catch ZSTD
+  // context use-after-free during DomainBridgeImpl destruction.
+  for (int iter = 0; iter < 4; ++iter) {
+    const std::string topic_name = "test_compress_teardown_" + std::to_string(iter);
+    std::atomic<int> received_count{0};
+    std::atomic<bool> stop_publishing{false};
+
+    auto pub = node_1_->create_publisher<test_msgs::msg::BasicTypes>(topic_name, pub_sub_qos_);
+    auto sub = node_2_->create_subscription<domain_bridge::msg::CompressedMsg>(
+      topic_name,
+      pub_sub_qos_,
+      [&received_count](const domain_bridge::msg::CompressedMsg &) {
+        received_count.fetch_add(1);
+      });
+
+    ScopedAsyncSpinner spinner{context_1_};
+    spinner.get_executor().add_node(node_1_);
+    spinner.get_executor().add_node(node_2_);
+
+    domain_bridge::DomainBridgeOptions options;
+    options.name("compress_teardown_" + std::to_string(iter));
+    options.mode(domain_bridge::DomainBridgeOptions::Mode::Compress);
+    auto bridge = std::make_unique<domain_bridge::DomainBridge>(options);
+    bridge->bridge_topic(topic_name, "test_msgs/msg/BasicTypes", kDomain1, kDomain2);
+    bridge->add_to_executor(spinner.get_executor());
+
+    std::thread pub_thread([&pub, &stop_publishing]() {
+        test_msgs::msg::BasicTypes msg;
+        while (!stop_publishing.load()) {
+          msg.int32_value++;
+          pub->publish(msg);
+          std::this_thread::sleep_for(2ms);
+        }
+      });
+
+    EXPECT_TRUE(poll_condition([&received_count]() {return received_count.load() >= 5;}, 10s));
+
+    // Destroy the bridge while messages are actively flowing and executor is spinning
+    bridge.reset();
+
+    stop_publishing.store(true);
+    pub_thread.join();
+  }
+
+  for (int iter = 0; iter < 4; ++iter) {
+    const std::string topic_name = "test_decompress_teardown_" + std::to_string(iter);
+    std::atomic<int> received_count{0};
+    std::atomic<bool> stop_publishing{false};
+
+    auto pub = node_1_->create_publisher<domain_bridge::msg::CompressedMsg>(
+      topic_name, pub_sub_qos_);
+    auto sub = node_2_->create_subscription<test_msgs::msg::BasicTypes>(
+      topic_name,
+      pub_sub_qos_,
+      [&received_count](const test_msgs::msg::BasicTypes &) {
+        received_count.fetch_add(1);
+      });
+
+    ScopedAsyncSpinner spinner{context_1_};
+    spinner.get_executor().add_node(node_1_);
+    spinner.get_executor().add_node(node_2_);
+
+    domain_bridge::DomainBridgeOptions options;
+    options.name("decompress_teardown_" + std::to_string(iter));
+    options.mode(domain_bridge::DomainBridgeOptions::Mode::Decompress);
+    auto bridge = std::make_unique<domain_bridge::DomainBridge>(options);
+    bridge->bridge_topic(topic_name, "test_msgs/msg/BasicTypes", kDomain1, kDomain2);
+    bridge->add_to_executor(spinner.get_executor());
+
+    rclcpp::Serialization<test_msgs::msg::BasicTypes> serializer;
+    test_msgs::msg::BasicTypes msg;
+    rclcpp::SerializedMessage serialized_msg;
+    serializer.serialize_message(&msg, &serialized_msg);
+    domain_bridge::msg::CompressedMsg compressed_msg;
+    std::unique_ptr<ZSTD_CCtx, size_t (*)(ZSTD_CCtx *)> cctx{
+      ZSTD_createCCtx(), &ZSTD_freeCCtx};
+    compressed_msg.data = domain_bridge::compress_message(cctx.get(), std::move(serialized_msg));
+
+    std::thread pub_thread([&pub, &compressed_msg, &stop_publishing]() {
+        while (!stop_publishing.load()) {
+          pub->publish(compressed_msg);
+          std::this_thread::sleep_for(2ms);
+        }
+      });
+
+    EXPECT_TRUE(poll_condition([&received_count]() {return received_count.load() >= 5;}, 10s));
+
+    // Destroy the bridge while compressed messages are actively flowing
+    bridge.reset();
+
+    stop_publishing.store(true);
+    pub_thread.join();
+  }
 }
