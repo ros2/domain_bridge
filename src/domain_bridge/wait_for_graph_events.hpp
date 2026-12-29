@@ -21,7 +21,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <exception>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -67,14 +70,30 @@ public:
 
   ~WaitForGraphEvents()
   {
-    for (auto & t : waiting_threads_) {
-      // Notify and join
+    ThreadMap threads_to_join;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      shutting_down_.store(true);
+      threads_to_join.swap(waiting_threads_);
+    }
+    for (auto & t : threads_to_join) {
       {
-        std::lock_guard guard{t.second.mutex};
-        t.second.shutting_down = true;
+        std::lock_guard<std::mutex> guard{t.second.mutex};
+        t.second.shutting_down.store(true);
       }
       t.second.cv.notify_all();
-      t.second.thread.join();
+      if (t.first) {
+        try {
+          t.first->get_node_graph_interface()->notify_graph_change();
+        } catch (const std::exception &) {
+          // Ignore errors if the node context is already shut down
+        }
+      }
+    }
+    for (auto & t : threads_to_join) {
+      if (t.second.thread.joinable()) {
+        t.second.thread.join();
+      }
     }
   }
 
@@ -97,11 +116,14 @@ public:
     std::function<void()> callback)
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (shutting_down_.load()) {
+      return;
+    }
     auto it_emplaced_pair = waiting_threads_.try_emplace(node);
     auto & t = it_emplaced_pair.first->second;
     {
-      std::lock_guard<std::mutex> lock(t.mutex);
-      t.clients_callback_vec.push_back({client, callback});
+      std::lock_guard<std::mutex> t_lock(t.mutex);
+      t.clients_callback_vec.push_back({std::move(client), std::move(callback)});
     }
     // If we already have a thread for this node, then notify that there is a new callback
     if (!it_emplaced_pair.second) {
@@ -174,7 +196,7 @@ public:
 
   void set_delay(const std::chrono::milliseconds & delay)
   {
-    delay_ = delay;
+    delay_.store(delay);
   }
 
 private:
@@ -199,7 +221,7 @@ private:
     std::mutex mutex;
     std::vector<TopicAndCallback> topics_callback_vec;
     std::vector<ClientAndCallback> clients_callback_vec;
-    bool shutting_down = false;
+    std::atomic<bool> shutting_down{false};
   };
   using ThreadMap = std::unordered_map<
     std::shared_ptr<rclcpp::Node>,
@@ -226,7 +248,7 @@ private:
     // https://github.com/ros2/rosbag2/blob/master/rosbag2_transport/src/rosbag2_transport/qos.cpp
 
     // Wait to allow publishers to become available
-    std::this_thread::sleep_for(delay_);
+    std::this_thread::sleep_for(delay_.load());
 
     // Query QoS info for publishers
     std::vector<rclcpp::TopicEndpointInfo> endpoint_info_vec;
@@ -311,83 +333,104 @@ private:
       {
         auto event = node->get_graph_event();
         while (true) {
+          if (t.shutting_down.load()) {
+            return;
+          }
           // Wait for graph event
           // Note, in case new publishers don't trigger a graph event we add a
           // timeout so that we can still poll periodically for new publishers
           node->wait_for_graph_change(event, std::chrono::seconds(1));
           event->check_and_clear();
 
+          std::vector<std::function<void()>> ready_client_callbacks;
+          std::vector<TopicAndCallback> topics_snapshot;
           {
             std::unique_lock<std::mutex> lock(t.mutex);
             // If we're shutting down, exit the thread
-            if (t.shutting_down) {
+            if (t.shutting_down.load()) {
               return;
             }
-            {
-              // Check if a matching service server was found
-              auto it = t.clients_callback_vec.begin();
-              while (it != t.clients_callback_vec.end()) {
-                if (it->client->service_is_ready()) {
-                  it->cb();
-                  it = t.clients_callback_vec.erase(it);
-                } else {
-                  ++it;
-                }
+            // Check if a matching service server was found
+            auto it = t.clients_callback_vec.begin();
+            while (it != t.clients_callback_vec.end()) {
+              if (it->client->service_is_ready()) {
+                ready_client_callbacks.push_back(std::move(it->cb));
+                it = t.clients_callback_vec.erase(it);
+              } else {
+                ++it;
               }
             }
-            {
-              // Check if QoS is ready for any of the topics
-              auto it = t.topics_callback_vec.begin();
-              while (it != t.topics_callback_vec.end()) {
-                const std::string & topic = it->topic;
-                const auto & callback_variant = it->cb;
-                bool is_publisher = it->is_publisher;
-                std::optional<QosMatchInfo> opt_qos;
-                try {
-                  opt_qos = this->get_topic_qos(topic, *node, is_publisher);
-                } catch (const rclcpp::exceptions::RCLError & ex) {
-                  // If the context was shutdown, then exit cleanly
-                  // This can happen if we get a SIGINT
-                  const auto context = node->get_node_options().context();
-                  if (!context->is_valid()) {
-                    return;
-                  }
-                  auto entity_type = is_publisher ? "publisher" : "subscription";
-                  // Otherwise, don't crash if there was a hiccup querying the topic endpoint
-                  // Log an error instead
-                  std::cerr << "Failed to query " << entity_type << " info for topic '" <<
-                    topic << "': " << ex.what() << std::endl;
-                }
-                if (std::holds_alternative<std::function<void()>>(callback_variant)) {
-                  // waiting until no entity is available
-                  if (!opt_qos) {
-                    auto callback = std::get<std::function<void()>>(callback_variant);
-                    callback();
-                  }
-                  ++it;
-                } else {
-                  // waiting for discovered entity
-                  if (opt_qos) {
-                    auto callback = std::get<std::function<void(const QosMatchInfo &)>>(
-                      callback_variant);
-                    const QosMatchInfo & qos = opt_qos.value();
-                    callback(qos);
-                  }
-                  ++it;
-                }
-              }
-            }
+            // Snapshot topic callbacks so user callbacks run without holding t.mutex
+            topics_snapshot = t.topics_callback_vec;
+          }
 
-            // It's only worth continuing if we have callbacks to handle
-            // or we're shutting down
+          // Invoke ready service callbacks without holding t.mutex
+          for (auto & cb : ready_client_callbacks) {
+            if (t.shutting_down.load()) {
+              return;
+            }
+            cb();
+          }
+
+          // Check if QoS is ready for any of the topics without holding t.mutex
+          for (const auto & topic_cb : topics_snapshot) {
+            if (t.shutting_down.load()) {
+              return;
+            }
+            const std::string & topic = topic_cb.topic;
+            const auto & callback_variant = topic_cb.cb;
+            bool is_publisher = topic_cb.is_publisher;
+            std::optional<QosMatchInfo> opt_qos;
+            try {
+              opt_qos = this->get_topic_qos(topic, *node, is_publisher);
+            } catch (const rclcpp::exceptions::RCLError & ex) {
+              // If the context was shutdown, then exit cleanly
+              // This can happen if we get a SIGINT
+              const auto context = node->get_node_options().context();
+              if (!context->is_valid()) {
+                return;
+              }
+              auto entity_type = is_publisher ? "publisher" : "subscription";
+              // Otherwise, don't crash if there was a hiccup querying the topic endpoint
+              // Log an error instead
+              std::cerr << "Failed to query " << entity_type << " info for topic '" <<
+                topic << "': " << ex.what() << std::endl;
+            }
+            if (t.shutting_down.load()) {
+              return;
+            }
+            if (std::holds_alternative<std::function<void()>>(callback_variant)) {
+              // waiting until no entity is available
+              if (!opt_qos) {
+                const auto & callback = std::get<std::function<void()>>(callback_variant);
+                callback();
+              }
+            } else {
+              // waiting for discovered entity
+              if (opt_qos) {
+                const auto & callback = std::get<std::function<void(const QosMatchInfo &)>>(
+                  callback_variant);
+                const QosMatchInfo & qos = opt_qos.value();
+                callback(qos);
+              }
+            }
+          }
+
+          // It's only worth continuing if we have callbacks to handle
+          // or we're shutting down
+          {
+            std::unique_lock<std::mutex> lock(t.mutex);
             t.cv.wait(
               lock,
               [&t]
               {
                 return (t.topics_callback_vec.size() > 0u) ||
                        (t.clients_callback_vec.size() > 0u) ||
-                       t.shutting_down;
+                       t.shutting_down.load();
               });
+            if (t.shutting_down.load()) {
+              return;
+            }
           }
         }
       };
@@ -405,8 +448,14 @@ private:
     CallbackT callback,
     bool is_publisher)
   {
+    if (shutting_down_.load()) {
+      return;
+    }
     // If the QoS is already available, trigger the callback immediately
     auto opt_qos = get_topic_qos(topic, *node, is_publisher);
+    if (shutting_down_.load()) {
+      return;
+    }
     using T = std::decay_t<CallbackT>;
 
     if constexpr (std::is_same_v<T, std::function<void(const QosMatchInfo &)>>) {
@@ -428,11 +477,14 @@ private:
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (shutting_down_.load()) {
+      return;
+    }
     auto it_emplaced_pair = waiting_threads_.try_emplace(node);
     auto & t = it_emplaced_pair.first->second;
     {
-      std::lock_guard<std::mutex> lock(t.mutex);
-      t.topics_callback_vec.push_back({topic, callback, is_publisher});
+      std::lock_guard<std::mutex> t_lock(t.mutex);
+      t.topics_callback_vec.push_back({topic, std::move(callback), is_publisher});
     }
     // If we already have a thread for this node, then notify that there is a new callback
     if (!it_emplaced_pair.second) {
@@ -446,11 +498,14 @@ private:
   /// Threads used for waiting on publishers to become available
   ThreadMap waiting_threads_;
 
-  /// Mutex for waiting_threads_
+  /// Mutex for waiting_threads_ and shutting_down_
   std::mutex mutex_;
 
+  /// Indicates whether this object is shutting down
+  std::atomic<bool> shutting_down_{false};
+
   /// Amount of time to wait for publishers before getting QoS
-  std::chrono::milliseconds delay_;
+  std::atomic<std::chrono::milliseconds> delay_{std::chrono::milliseconds{0}};
 };  // class WaitForGraphEvents
 
 }  // namespace domain_bridge
